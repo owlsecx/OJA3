@@ -1,0 +1,13 @@
+#!/usr/bin/env xdg-open
+
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=OJA3
+Comment=TLS fingerprinting — JA3, JA3S, JA4 from pcap, hex or a live server
+Exec=OJA3
+Icon=/usr/share/icons/Owl.png
+Terminal=true
+Categories=ORecon;
+Keywords=OJA3;owlsec;security;tls;ja3;ja3s;ja4;fingerprint;pcap;clienthello;
+StartupNotify=true
