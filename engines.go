@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -60,8 +61,8 @@ func heuristics(r *Report, fr fpResult) {
 			Subject: fr.Flow, Evidence: trunc(strings.Join(weak, ", "), 120), CWE: "CWE-327"})
 	}
 	if clientNegVersion(ch) >= 0x0303 && !grease && nc > 5 {
-		r.AddFinding(Finding{ID: "JA3-NOGREASE", Severity: SevInfo, Title: "No GREASE values — not a modern mainstream browser",
-			Subject: fr.Flow, Description: "Chrome/Firefox/Safari send GREASE; libraries and many tools do not."})
+		r.AddFinding(Finding{ID: "JA3-NOGREASE", Severity: SevInfo, Title: "No GREASE values — not Chrome, Edge or Safari",
+			Subject: fr.Flow, Description: "Chromium browsers and Safari send GREASE; Firefox, libraries and many tools do not."})
 	}
 }
 
@@ -126,19 +127,22 @@ func runHex(hexStr string, bl map[string]blockEntry) (*Report, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid hex: %v", err)
 	}
-	ht, body, err := handshakeBody(b)
+	ht, body, complete, err := handshakeMessage(b)
 	if err != nil {
 		// maybe it's a bare handshake message without the record layer
 		if len(b) > 4 && (b[0] == 1 || b[0] == 2) {
 			ht = b[0]
 			hlen := int(b[1])<<16 | int(b[2])<<8 | int(b[3])
 			body = b[4:]
-			if hlen < len(body) {
+			if complete = hlen <= len(body); complete {
 				body = body[:hlen]
 			}
 		} else {
 			return nil, errNotHello
 		}
+	}
+	if !complete {
+		return nil, errors.New("the hello is cut off: a fingerprint of a part would be wrong")
 	}
 	var fr fpResult
 	switch ht {
@@ -168,40 +172,47 @@ func runHex(hexStr string, bl map[string]blockEntry) (*Report, error) {
 
 type extracted struct {
 	results []fpResult
+	links   []uint32
+	cut     int // hellos the capture holds only in part
 }
 
-func extractFromPcap(data []byte, bl map[string]blockEntry) (*extracted, uint32, error) {
-	pkts, lt, err := readPcap(data)
+func extractFromPcap(data []byte, bl map[string]blockEntry) (*extracted, error) {
+	pkts, links, err := readCapture(data)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
-	ex := &extracted{}
-	for _, p := range pkts {
-		if len(p.payload) < 6 || p.payload[0] != 0x16 {
-			continue
-		}
-		ht, body, err := handshakeBody(p.payload)
-		if err != nil {
-			continue
-		}
-		flow := fmt.Sprintf("%s:%d → %s:%d", p.src, p.sport, p.dst, p.dport)
-		switch ht {
-		case 1:
-			if ch, err := parseClientHello(body); err == nil && len(ch.Ciphers) > 0 {
-				fr := fingerprintClient(ch, flow)
-				fr.ch.SrcIP, fr.ch.DstIP = p.src, p.dst
-				matchBlock(&fr, bl)
-				ex.results = append(ex.results, fr)
+	hellos, cut := findHellos(pkts)
+	ex := &extracted{links: links, cut: cut}
+	for _, h := range hellos {
+		var fr fpResult
+		if h.kind == 1 {
+			ch, err := parseClientHello(h.body)
+			if err != nil || len(ch.Ciphers) == 0 {
+				continue
 			}
-		case 2:
-			if sh, err := parseServerHello(body); err == nil {
-				fr := fingerprintServer(sh, flow)
-				matchBlock(&fr, bl)
-				ex.results = append(ex.results, fr)
+			ch.SrcIP, ch.DstIP = h.pkt.src, h.pkt.dst
+			fr = fingerprintClient(ch, h.pkt.flow())
+		} else {
+			sh, err := parseServerHello(h.body)
+			if err != nil {
+				continue
 			}
+			fr = fingerprintServer(sh, h.pkt.flow())
 		}
+		matchBlock(&fr, bl)
+		ex.results = append(ex.results, fr)
 	}
-	return ex, lt, nil
+	return ex, nil
+}
+
+func linkNames(links []uint32) string {
+	names := map[uint32]string{0: "loopback", 108: "loopback", 1: "Ethernet", 12: "raw IP", 14: "raw IP", 101: "raw IP",
+		228: "raw IPv4", 229: "raw IPv6", 113: "Linux SLL", 276: "Linux SLL2"}
+	var out []string
+	for _, l := range links {
+		out = append(out, firstNonEmpty(names[l], fmt.Sprintf("%d (not supported)", l)))
+	}
+	return firstNonEmpty(strings.Join(out, ", "), "none")
 }
 
 func runPcap(path string, bl map[string]blockEntry) (*Report, error) {
@@ -209,48 +220,124 @@ func runPcap(path string, bl map[string]blockEntry) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
-	ex, lt, err := extractFromPcap(data, bl)
+	ex, err := extractFromPcap(data, bl)
 	if err != nil {
 		return nil, err
 	}
 	r := newReport("PCAP Fingerprints", path)
-	linkNames := map[uint32]string{1: "Ethernet", 101: "raw IP", 113: "Linux SLL", 276: "Linux SLL2"}
-	r.Add("Link type", firstNonEmpty(linkNames[lt], fmt.Sprintf("%d", lt)))
+	r.Add("Link type", linkNames(ex.links))
 	clients, servers, blocked := 0, 0, 0
-	var rows [][]string
+	var rows, short [][]string
 	for _, fr := range ex.results {
 		if fr.Kind == "client" {
 			clients++
 		} else {
 			servers++
 		}
-		if fr.blocked {
-			blocked++
-		}
-		heuristics(r, fr)
-		fp := fr.JA3
-		if fr.Kind == "server" {
-			fp = fr.JA3S
-		}
 		tag := ""
 		if fr.blocked {
+			blocked++
 			tag = color(" ⚑", cRed+cBold)
 		}
-		if len(rows) < CFG.Rows {
-			rows = append(rows, []string{fr.Kind, trunc(fr.Flow, 42), trunc(fr.SNI, 24), fp + tag, fr.JA4})
-		}
+		heuristics(r, fr)
+		fp := firstNonEmpty(fr.JA3, fr.JA3S)
+		rows = append(rows, []string{fr.Kind, fr.Flow, fr.SNI, fp + tag, fr.JA4})
+		short = append(short, []string{fr.Kind, trunc(fr.Flow, 46), trunc(fr.SNI, 24), fp + tag, fr.JA4})
 	}
 	r.AddHL("ClientHellos", strconv.Itoa(clients))
 	r.AddHL("ServerHellos", strconv.Itoa(servers))
+	if ex.cut > 0 {
+		r.Add("Incomplete hellos", strconv.Itoa(ex.cut))
+		r.Note("Incomplete hellos are not fingerprinted: packets are missing or were captured only in part.")
+	}
 	if bl != nil {
 		r.AddRaw("Blocklist hits", strconv.Itoa(blocked), float64(blocked), "", blocked > 0)
 	}
 	if len(ex.results) == 0 {
-		r.Note("No TLS ClientHello/ServerHello found. Capture must be pcap (not pcapng) and contain the handshake.")
+		r.Note("No complete TLS ClientHello/ServerHello found. The capture must contain the start of the connections.")
 	}
 	r.SetTable([]string{"Side", "Flow", "SNI", "JA3/JA3S", "JA4"}, rows)
+	r.colorRows = short
 	if len(r.Findings) == 0 && len(ex.results) > 0 {
 		r.AddFinding(Finding{Severity: SevInfo, Title: "No suspicious fingerprints", Subject: path})
+	}
+	return r, nil
+}
+
+// ── two captures ────────────────────────────────────────────────
+
+type fpGroup struct {
+	side, fp, ja3, names string
+	count                [2]int
+}
+
+// runCompareCaptures lists the fingerprints that only one of two captures has.
+// Clients are matched by JA4: browsers shuffle their extensions, so their JA3
+// changes with every connection.
+func runCompareCaptures(oldPath, newPath string, bl map[string]blockEntry) (*Report, error) {
+	groups := map[string]*fpGroup{}
+	var order []string
+	for i, path := range []string{oldPath, newPath} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		ex, err := extractFromPcap(data, bl)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		for _, fr := range ex.results {
+			fp := firstNonEmpty(fr.JA4, fr.JA3S)
+			key := fr.Kind + fp
+			g := groups[key]
+			if g == nil {
+				g = &fpGroup{side: fr.Kind, fp: fp, ja3: firstNonEmpty(fr.JA3, fr.JA3S)}
+				groups[key] = g
+				order = append(order, key)
+			}
+			g.count[i]++
+			if name := firstNonEmpty(fr.SNI, fr.Flow); !strings.Contains(g.names, name) && len(g.names) < 200 {
+				g.names = strings.TrimPrefix(g.names+", "+name, ", ")
+			}
+		}
+	}
+	r := newReport("Compare Captures", oldPath+" → "+newPath)
+	var rows, short [][]string
+	fresh, gone, same := 0, 0, 0
+	for _, state := range []string{"new", "gone", "both"} {
+		for _, key := range order {
+			g := groups[key]
+			is := "both"
+			if g.count[0] == 0 {
+				is = "new"
+			} else if g.count[1] == 0 {
+				is = "gone"
+			}
+			if is != state {
+				continue
+			}
+			switch is {
+			case "new":
+				fresh++
+			case "gone":
+				gone++
+			default:
+				same++
+			}
+			row := []string{is, g.side, g.fp, g.ja3, strconv.Itoa(g.count[0]), strconv.Itoa(g.count[1]), g.names}
+			rows = append(rows, row)
+			cut := slices.Clone(row)
+			cut[6] = trunc(g.names, 40)
+			short = append(short, cut)
+		}
+	}
+	r.AddRaw("New fingerprints", strconv.Itoa(fresh), float64(fresh), "", true)
+	r.Add("Gone", strconv.Itoa(gone))
+	r.Add("In both", strconv.Itoa(same))
+	r.SetTable([]string{"State", "Side", "JA4 / JA3S", "JA3 (first seen)", "Old", "New", "Seen with"}, rows)
+	r.colorRows = short
+	if fresh > 0 {
+		r.exitCode = 1
 	}
 	return r, nil
 }
@@ -314,10 +401,10 @@ func keyShareX25519() []byte {
 func runLive(ctx context.Context, target, sni string, bl map[string]blockEntry) (*Report, error) {
 	host, port, err := net.SplitHostPort(target)
 	if err != nil {
-		host, port = target, "443"
+		host, port = strings.Trim(target, "[]"), "443"
 		target = net.JoinHostPort(host, port)
 	}
-	if sni == "" {
+	if sni == "" && net.ParseIP(host) == nil { // an address is no valid SNI
 		sni = host
 	}
 	d := net.Dialer{Timeout: time.Duration(CFG.Timeout) * time.Second}
@@ -338,11 +425,13 @@ func runLive(ctx context.Context, target, sni string, bl map[string]blockEntry) 
 		n, err := conn.Read(tmp)
 		if n > 0 {
 			buf = append(buf, tmp[:n]...)
-			if ht, body, e := handshakeBody(buf); e == nil && ht == 2 {
-				if s, e2 := parseServerHello(body); e2 == nil {
-					sh = s
-					break
-				}
+			ht, body, complete, e := handshakeMessage(buf)
+			if e != nil {
+				break
+			}
+			if complete && ht == 2 {
+				sh, _ = parseServerHello(body)
+				break
 			}
 		}
 		if err != nil {
@@ -354,7 +443,7 @@ func runLive(ctx context.Context, target, sni string, bl map[string]blockEntry) 
 	}
 	fr := fingerprintServer(sh, target)
 	matchBlock(&fr, bl)
-	r := newReport("Live Server Fingerprint", target+" (SNI "+sni+")")
+	r := newReport("Live Server Fingerprint", target+" (SNI "+firstNonEmpty(sni, "none")+")")
 	metaFor(r, fr)
 	heuristics(r, fr)
 	decodedTables(r, fr)

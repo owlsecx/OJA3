@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"math"
 	"os"
 	"os/exec"
@@ -320,6 +321,64 @@ func (r *Report) Markdown() string {
 	return b.String()
 }
 
+// HTML renders the report as one self-contained page.
+func (r *Report) HTML() string {
+	r.Finalize()
+	e := html.EscapeString
+	var tiles [][3]string
+	var facts [][]string
+	for _, m := range r.Metrics {
+		v := stripANSI(m.Value)
+		if len(v) <= 12 {
+			tiles = append(tiles, [3]string{m.Name, v, m.Unit})
+		} else {
+			facts = append(facts, []string{e(m.Name), e(v)})
+		}
+	}
+	if r.Grade != "" {
+		tiles = append(tiles, [3]string{"Grade", r.Grade, countsLine(r.Findings)})
+	}
+	body := htmlTiles(tiles)
+	if len(facts) > 0 {
+		body += "<h2>Details</h2>" + htmlTable([]string{"Item", "Value"}, facts, false)
+	}
+	if len(r.Rows) > 0 || len(r.Findings) > 0 {
+		body += "<h2>Results</h2>" + htmlSearch("Filter…")
+	}
+	if len(r.Findings) > 0 {
+		var rows [][]string
+		for _, f := range r.Findings {
+			text := "<b>" + e(f.Title) + "</b>"
+			for _, s := range []string{f.Description, f.Remediation} {
+				if s != "" {
+					text += "<br>" + e(stripANSI(s))
+				}
+			}
+			rows = append(rows, []string{htmlChip(strings.ToLower(f.Severity), f.Severity), text, e(stripANSI(f.Subject)), e(stripANSI(f.Evidence))})
+		}
+		body += "<h2>Findings</h2>" + htmlTable([]string{"Severity", "Finding", "Subject", "Evidence"}, rows, true)
+	}
+	if len(r.Rows) > 0 {
+		var rows [][]string
+		for _, row := range r.Rows {
+			cells := make([]string, len(row))
+			for i, c := range row {
+				cells[i] = e(c)
+			}
+			rows = append(rows, cells)
+		}
+		body += "<h2>Table</h2>" + htmlTable(r.Headers, rows, true)
+	}
+	if r.Body != "" {
+		body += `<h2>Output</h2><div class="card"><pre style="margin:0;white-space:pre-wrap">` + e(stripANSI(r.Body)) + "</pre></div>"
+	}
+	meta := [][2]string{{"Date", r.Timestamp}}
+	if r.Target != "" {
+		meta = append([][2]string{{"Target", stripANSI(r.Target)}}, meta...)
+	}
+	return htmlPage(appName, appVersion, appAuthor+" · "+appWebsite, r.Test, meta, body, strings.Join(r.Notes, " "))
+}
+
 // CSV exports findings (or the details table when there are none).
 func (r *Report) CSV() string {
 	var buf strings.Builder
@@ -409,6 +468,8 @@ func (r *Report) export(format string) string {
 		return r.CSV()
 	case "sarif":
 		return r.SARIF()
+	case "html":
+		return r.HTML()
 	}
 	return r.Text()
 }
@@ -423,6 +484,8 @@ func formatFromExt(path string) string {
 		return "csv"
 	case ".sarif":
 		return "sarif"
+	case ".html", ".htm":
+		return "html"
 	}
 	return "txt"
 }
@@ -554,7 +617,10 @@ func (r *Report) Print() {
 		if rows == nil {
 			rows = r.Rows
 		}
-		table(r.Headers, rows, nil)
+		table(r.Headers, rows[:min(len(rows), CFG.Rows)], nil)
+		if len(rows) > CFG.Rows {
+			infoMsg(fmt.Sprintf("%d more rows — saved reports hold all of them", len(rows)-CFG.Rows))
+		}
 	}
 	if r.Body != "" {
 		section("Output")
@@ -594,11 +660,11 @@ func offerSaveReport(r *Report) {
 		return
 	}
 	fmt.Println()
-	opts := [][2]string{{"1", "Text      (.txt)"}, {"2", "JSON      (.json)"}, {"3", "Markdown  (.md)"}, {"4", "CSV       (.csv)"}}
+	opts := [][2]string{{"1", "Text      (.txt)"}, {"2", "JSON      (.json)"}, {"3", "Markdown  (.md)"}, {"4", "CSV       (.csv)"}, {"6", "HTML      (.html)"}}
 	if len(r.Findings) > 0 {
 		opts = append(opts, [2]string{"5", "SARIF 2.1 (.sarif) — for code-scanning dashboards"})
 	}
-	format := map[string]string{"1": "txt", "2": "json", "3": "md", "4": "csv", "5": "sarif"}[menuChoice(opts, "Format")]
+	format := map[string]string{"1": "txt", "2": "json", "3": "md", "4": "csv", "5": "sarif", "6": "html"}[menuChoice(opts, "Format")]
 	saveToLocation([]byte(r.export(format)), strings.ToLower(appName)+"_"+r.Slug()+"_"+time.Now().Format("20060102_150405")+"."+format)
 }
 

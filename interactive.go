@@ -26,7 +26,7 @@ func loadBlocklistCfg() map[string]blockEntry {
 
 func modulePcap(ctx context.Context) {
 	printHeader("Fingerprint a PCAP")
-	hintMsg("Classic pcap (not pcapng). Convert: tshark -F pcap -r in.pcapng -w out.pcap")
+	hintMsg("pcap or pcapng, IPv4 and IPv6. Capture the start of the connections.")
 	section("Input")
 	p := askFile("PCAP path")
 	r, err := runPcap(p, loadBlocklistCfg())
@@ -81,11 +81,22 @@ func moduleCompare(ctx context.Context) {
 	finishReport(runCompare(askRequired("Fingerprint A"), askRequired("Fingerprint B")))
 }
 
+func moduleCompareCaptures(ctx context.Context) {
+	printHeader("Compare Two Captures")
+	hintMsg("Shows the fingerprints that are new in the second capture, and those that are gone.")
+	section("Input")
+	a, b := askFile("Older capture"), askFile("Newer capture")
+	r, err := runCompareCaptures(a, b, loadBlocklistCfg())
+	if handleErr(err) {
+		finishReport(r)
+	}
+}
+
 func moduleReference(ctx context.Context) {
 	printHeader("TLS Fingerprint Reference")
 	section("JA3 (client)")
 	kv("Formula", "MD5( version,ciphers,extensions,curves,pointformats )")
-	kv("Fields", "decimal, '-'-joined; GREASE values are kept, not removed")
+	kv("Fields", "decimal, '-'-joined; GREASE values are left out")
 	section("JA3S (server)")
 	kv("Formula", "MD5( version,cipher,extensions )")
 	section("JA4 (client, TCP)")
@@ -98,7 +109,7 @@ func moduleReference(ctx context.Context) {
 	}
 	table([]string{"Hex", "Dec", "Name"}, rows, []string{cCyan, cDim, cWhite})
 	section("Notes")
-	hintMsg("GREASE (RFC 8701) marks modern browsers; its absence suggests a library or tool.")
+	hintMsg("GREASE (RFC 8701) marks Chromium browsers and Safari; Firefox, libraries and tools do not send it.")
 	hintMsg("A JA3 is shared by every client built the same way — treat it as a hint, not proof.")
 	hintMsg("Get a live JA3 blocklist from sslbl.abuse.ch (ja3_fingerprints.csv).")
 }
@@ -131,6 +142,7 @@ func init() {
 		{"5", cCyan, "Compare", "Compare two fingerprints", moduleCompare},
 		{"6", cMagenta, "Reference", "JA3/JA3S/JA4 formulas, extensions", moduleReference},
 		{"7", cMagenta, "Generate Demo PCAP", "Sample handshakes for testing", moduleDemo},
+		{"8", cCyan, "Compare Captures", "New and gone fingerprints", moduleCompareCaptures},
 		{"S", cYellow, "Settings", "Blocklist, rows, timeout", moduleSettings},
 		{"H", cYellow, "History", "View & search past operations", showHistory},
 		{"?", cBlue, "Help", "Usage guide", showHelp},
@@ -152,6 +164,7 @@ func toolHelp(h helpBox) {
 		"OJA3 --hex '160301...'                    (decode one hello)",
 		"OJA3 --live example.com                   (server JA3S)",
 		"OJA3 --live 10.0.0.5:8443 --sni api.local",
-		"OJA3 --compare <ja3a> <ja3b>              OJA3 --demo out.pcap")
+		"OJA3 --compare <ja3a> <ja3b>              OJA3 --demo out.pcap",
+		"OJA3 --compare monday.pcap friday.pcapng  (new fingerprints)")
 	h.End()
 }

@@ -50,7 +50,7 @@ func showHelp(ctx context.Context) {
 	h.End()
 	toolHelp(h)
 	h.Hdr("SAVE RESULTS")
-	h.Rows("After each operation you can save the report as TXT or JSON to:",
+	h.Rows("After each operation you can save the report (TXT, HTML, JSON …) to:",
 		"  [1] Default save directory (see Settings)",
 		"  [2] Current working directory",
 		"  [3] Home directory",

@@ -17,10 +17,10 @@ func cliUsage() {
 	u.Title()
 	u.P("Usage: OJA3 [ACTION] [OPTIONS]        (no arguments = interactive menu)")
 	u.H("Actions")
-	u.F("--pcap FILE", "Fingerprint every TLS hello in a capture")
+	u.F("--pcap FILE", "Fingerprint every TLS hello in a pcap or pcapng capture")
 	u.F("--hex STRING", "Decode a ClientHello/ServerHello hex")
 	u.F("--live HOST[:PORT]", "Fingerprint a server's ServerHello (JA3S)")
-	u.F("--compare A B", "Compare two fingerprints")
+	u.F("--compare A B", "Compare two fingerprints, or two captures: what is new in B")
 	u.F("--demo FILE", "Write a sample pcap")
 	u.H("Options")
 	u.F("--blocklist FILE", "JA3 blocklist (abuse.ch CSV or MD5 list)")
@@ -28,11 +28,17 @@ func cliUsage() {
 	u.F("--timeout SEC", "Network timeout for --live")
 	u.H("Output")
 	u.F("--json", "Print the report as JSON")
-	u.F("--save FILE", "Save as .txt .json .md .csv .sarif")
+	u.F("--save FILE", "Save as .txt .html .json .md .csv .sarif")
 	u.F("--no-color", "Disable ANSI colours")
 	u.F("--version", "Show version")
 	u.P("")
 	u.P("Exit status for --pcap/--live: 0 = clean, 3 = HIGH/CRITICAL findings.")
+	u.P("Exit status for --compare: 0 = identical / nothing new, 1 = different / new fingerprints.")
+}
+
+func isFile(p string) bool {
+	st, err := os.Stat(cleanPath(p))
+	return err == nil && !st.IsDir()
 }
 
 func cliMain(args []string) int {
@@ -87,7 +93,9 @@ func cliMain(args []string) int {
 			return cliFail(err.Error())
 		}
 	} else if CFG.Blocklist != "" {
-		bl, _ = loadBlocklist(CFG.Blocklist)
+		if bl, err = loadBlocklist(CFG.Blocklist); err != nil {
+			fmt.Fprintln(os.Stderr, color("[!] ", cOrange)+"no blocklist check: "+err.Error())
+		}
 	}
 	strongExit := func(r *Report, err error) int {
 		code := cliFinish(r, err, jsonOut, saveFile)
@@ -110,7 +118,11 @@ func cliMain(args []string) int {
 		return cliFinish(r, nil, jsonOut, saveFile)
 	case compare:
 		if len(pos) < 2 {
-			return cliFail("--compare needs two fingerprints")
+			return cliFail("--compare needs two fingerprints or two captures")
+		}
+		if isFile(pos[0]) || isFile(pos[1]) {
+			r, err := runCompareCaptures(cleanPath(pos[0]), cleanPath(pos[1]), bl)
+			return cliFinish(r, err, jsonOut, saveFile)
 		}
 		return cliFinish(runCompare(pos[0], pos[1]), nil, jsonOut, saveFile)
 	case pcap != "":

@@ -30,15 +30,20 @@ func fingerprintClient(ch *clientHello, flow string) fpResult {
 	s, d := ja3(ch)
 	return fpResult{Kind: "client", Flow: flow, SNI: ch.SNI, Version: tlsVersionName(clientNegVersion(ch)),
 		JA3: d, JA3Str: s, JA4: ja4(ch), Ciphers: len(noGREASE(ch.Ciphers)), Exts: len(noGREASE(ch.Extensions)),
-		ALPN: strings.Join(ch.ALPN, ","), ch: ch}
+		ALPN: cleanText(strings.Join(ch.ALPN, ",")), ch: ch}
 }
 
+// clientNegVersion is the highest version the client offers: the
+// supported_versions extension decides when it is there.
 func clientNegVersion(ch *clientHello) uint16 {
-	best := ch.LegacyVersion
+	var best uint16
 	for _, v := range ch.SupportedVers {
 		if !isGREASE(v) && v > best {
 			best = v
 		}
+	}
+	if best == 0 {
+		return ch.LegacyVersion
 	}
 	return best
 }
@@ -50,7 +55,7 @@ func fingerprintServer(sh *serverHello, flow string) fpResult {
 		v = sh.SupportedVers[0]
 	}
 	return fpResult{Kind: "server", Flow: flow, Version: tlsVersionName(v), JA3S: d, JA3Str: s,
-		ALPN: sh.ALPN, sh: sh}
+		ALPN: cleanText(sh.ALPN), sh: sh}
 }
 
 func matchBlock(r *fpResult, bl map[string]blockEntry) {

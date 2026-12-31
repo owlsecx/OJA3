@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,10 +23,11 @@ func u16join(v []uint16, sep string) string {
 	return strings.Join(s, sep)
 }
 
-// ja3 builds the JA3 string and MD5 digest (GREASE values are preserved, per spec).
+// ja3 builds the JA3 string and MD5 digest. GREASE values are left out, as in
+// the reference implementation: a client that uses GREASE has one JA3.
 func ja3(ch *clientHello) (string, string) {
-	str := fmt.Sprintf("%d,%s,%s,%s,%s", ch.LegacyVersion, u16join(ch.Ciphers, "-"),
-		u16join(ch.Extensions, "-"), u16join(ch.Curves, "-"), u16join(ch.PointFormats, "-"))
+	str := fmt.Sprintf("%d,%s,%s,%s,%s", ch.LegacyVersion, u16join(noGREASE(ch.Ciphers), "-"),
+		u16join(noGREASE(ch.Extensions), "-"), u16join(noGREASE(ch.Curves), "-"), u16join(ch.PointFormats, "-"))
 	sum := md5.Sum([]byte(str))
 	return str, hex.EncodeToString(sum[:])
 }
@@ -47,13 +49,7 @@ func noGREASE(v []uint16) []uint16 {
 }
 
 func ja4Version(ch *clientHello) string {
-	best := ch.LegacyVersion
-	for _, v := range ch.SupportedVers {
-		if !isGREASE(v) && v > best {
-			best = v
-		}
-	}
-	return map[uint16]string{0x0304: "13", 0x0303: "12", 0x0302: "11", 0x0301: "10", 0x0300: "s3", 0x0002: "s2"}[best]
+	return map[uint16]string{0x0304: "13", 0x0303: "12", 0x0302: "11", 0x0301: "10", 0x0300: "s3", 0x0002: "s2"}[clientNegVersion(ch)]
 }
 
 func hexSorted(v []uint16) string {
@@ -73,6 +69,10 @@ func hexOrder(v []uint16) string {
 	return strings.Join(s, ",")
 }
 
+func isAlnum(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
+}
+
 // ja4 implements the FoxIO JA4 fingerprint (TCP).
 func ja4(ch *clientHello) string {
 	ver := ja4Version(ch)
@@ -80,7 +80,7 @@ func ja4(ch *clientHello) string {
 		ver = "00"
 	}
 	sni := "i"
-	if ch.SNI != "" {
+	if slices.Contains(ch.Extensions, 0x0000) {
 		sni = "d"
 	}
 	ciphers := noGREASE(ch.Ciphers)
@@ -91,10 +91,12 @@ func ja4(ch *clientHello) string {
 	alpn := "00"
 	if len(ch.ALPN) > 0 && ch.ALPN[0] != "" {
 		a := ch.ALPN[0]
-		if len(a) == 1 {
-			alpn = a + a
-		} else {
-			alpn = string(a[0]) + string(a[len(a)-1])
+		first, last := a[0], a[len(a)-1]
+		if isAlnum(first) && isAlnum(last) {
+			alpn = string([]byte{first, last})
+		} else { // not text: first and last digit of its hex form
+			h := hex.EncodeToString([]byte(a))
+			alpn = h[:1] + h[len(h)-1:]
 		}
 	}
 	a := fmt.Sprintf("t%s%s%02d%02d%s", ver, sni, cc, ec, alpn)

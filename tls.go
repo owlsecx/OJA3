@@ -3,6 +3,10 @@ package main
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // ═══════════════════════════════════════════════════════════════
@@ -36,27 +40,50 @@ type serverHello struct {
 
 var errNotHello = errors.New("not a TLS handshake ClientHello/ServerHello")
 
-// handshakeBody strips the TLS record + handshake headers, returning the body
-// and the handshake type (1=ClientHello, 2=ServerHello).
-func handshakeBody(b []byte) (byte, []byte, error) {
-	if len(b) < 9 || b[0] != 0x16 { // content type 22 = handshake
-		return 0, nil, errNotHello
+// handshakeMessage strips the TLS record and handshake headers and returns the
+// handshake type (1=ClientHello, 2=ServerHello) and its body. A message may be
+// spread over several records; complete is false when bytes are still missing.
+func handshakeMessage(b []byte) (ht byte, body []byte, complete bool, err error) {
+	if len(b) == 0 || b[0] != 0x16 || len(b) > 1 && b[1] != 0x03 { // content type 22 = handshake
+		return 0, nil, false, errNotHello
 	}
-	recLen := int(binary.BigEndian.Uint16(b[3:5]))
-	if recLen+5 > len(b) {
-		recLen = len(b) - 5 // tolerate a truncated capture
+	var msg []byte
+	for len(b) >= 5 && b[0] == 0x16 {
+		n := int(binary.BigEndian.Uint16(b[3:5]))
+		msg = append(msg, b[5:min(len(b), 5+n)]...)
+		if len(msg) >= 1 && msg[0] != 1 && msg[0] != 2 {
+			return msg[0], nil, true, nil
+		}
+		if len(msg) >= 4 {
+			if want := 4 + (int(msg[1])<<16 | int(msg[2])<<8 | int(msg[3])); len(msg) >= want {
+				return msg[0], msg[4:want], true, nil
+			}
+		}
+		if 5+n >= len(b) {
+			break
+		}
+		b = b[5+n:]
 	}
-	rec := b[5 : 5+recLen]
-	if len(rec) < 4 {
-		return 0, nil, errNotHello
+	if len(msg) > 0 {
+		ht = msg[0]
 	}
-	ht := rec[0]
-	hlen := int(rec[1])<<16 | int(rec[2])<<8 | int(rec[3])
-	body := rec[4:]
-	if hlen < len(body) {
-		body = body[:hlen]
+	return ht, nil, false, nil
+}
+
+// cleanText makes names from the wire safe to print: control characters and
+// broken UTF-8 become visible escapes.
+func cleanText(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		c, n := utf8.DecodeRuneInString(s[i:])
+		if c == utf8.RuneError && n == 1 || !unicode.IsPrint(c) {
+			fmt.Fprintf(&b, "\\x%02x", s[i:i+n])
+		} else {
+			b.WriteRune(c)
+		}
+		i += n
 	}
-	return ht, body, nil
+	return b.String()
 }
 
 type reader struct {
@@ -123,7 +150,7 @@ func parseExtensions(r *reader, isClient bool, ch *clientHello, sh *serverHello)
 				er.u8()  // type
 				n := int(er.u16())
 				if nm := er.bytes(n); nm != nil {
-					ch.SNI = string(nm)
+					ch.SNI = cleanText(string(nm))
 				}
 			}
 		case 0x000a: // supported_groups
